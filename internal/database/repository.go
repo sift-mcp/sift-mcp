@@ -21,7 +21,7 @@ func NewReportRepository(db *sql.DB) *ReportRepository {
 	return &ReportRepository{db: db}
 }
 
-func (r *ReportRepository) Store(ctx context.Context, report *core.TestReport) error {
+func (r *ReportRepository) Store(ctx context.Context, report *core.TestReport) (err error) {
 	rawJSON, err := json.Marshal(report)
 	if err != nil {
 		return fmt.Errorf("failed to marshal report: %w", err)
@@ -33,7 +33,7 @@ func (r *ReportRepository) Store(ctx context.Context, report *core.TestReport) e
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollback(tx, &err)
 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO test_reports (id, source, framework, total_tests, passed, failed, skipped, errored, duration_ms, raw_json, timestamp, created_at)
@@ -49,39 +49,45 @@ func (r *ReportRepository) Store(ctx context.Context, report *core.TestReport) e
 
 	for _, suite := range report.Suites {
 		for _, tc := range suite.Cases {
-			if tc.Status != core.TestStatusFailed && tc.Status != core.TestStatusErrored {
-				continue
-			}
-
-			failureMessage := ""
-			stackTrace := ""
-			severity := string(core.FailureSeverityMedium)
-
-			if tc.Failure != nil {
-				failureMessage = tc.Failure.Message
-				stackTrace = tc.Failure.StackTrace
-			}
-
-			if tc.Status == core.TestStatusErrored {
-				severity = string(core.FailureSeverityCritical)
-			} else {
-				severity = string(core.FailureSeverityHigh)
-			}
-
-			_, err = tx.ExecContext(ctx,
-				`INSERT INTO test_failures (id, report_id, test_name, classname, severity, failure_message, stack_trace, error_fingerprint, duration_ms, timestamp, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				uuid.New().String(), report.ID, tc.Name, tc.Classname,
-				severity, failureMessage, stackTrace, "",
-				tc.Duration.Milliseconds(), report.Timestamp, now,
-			)
-			if err != nil {
-				return fmt.Errorf("failed to store failure record: %w", err)
+			if err := insertFailure(ctx, tx, report, tc, now); err != nil {
+				return err
 			}
 		}
 	}
 
-	return tx.Commit()
+	return commit(tx)
+}
+
+func storedSeverity(status core.TestStatus) core.FailureSeverity {
+	if status == core.TestStatusErrored {
+		return core.FailureSeverityCritical
+	}
+	return core.FailureSeverityHigh
+}
+
+func insertFailure(ctx context.Context, tx *sql.Tx, report *core.TestReport, tc core.TestCase, now time.Time) error {
+	if tc.Status != core.TestStatusFailed && tc.Status != core.TestStatusErrored {
+		return nil
+	}
+
+	failureMessage := ""
+	stackTrace := ""
+	if tc.Failure != nil {
+		failureMessage = tc.Failure.Message
+		stackTrace = tc.Failure.StackTrace
+	}
+
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO test_failures (id, report_id, test_name, classname, severity, failure_message, stack_trace, error_fingerprint, duration_ms, timestamp, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		uuid.New().String(), report.ID, tc.Name, tc.Classname,
+		string(storedSeverity(tc.Status)), failureMessage, stackTrace, "",
+		tc.Duration.Milliseconds(), report.Timestamp, now,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to store failure record: %w", err)
+	}
+	return nil
 }
 
 func (r *ReportRepository) GetByID(ctx context.Context, id string) (*core.TestReport, error) {
@@ -104,7 +110,7 @@ func (r *ReportRepository) GetByID(ctx context.Context, id string) (*core.TestRe
 	return &report, nil
 }
 
-func (r *ReportRepository) GetByTimeRange(ctx context.Context, start, end time.Time) ([]*core.TestReport, error) {
+func (r *ReportRepository) GetByTimeRange(ctx context.Context, start, end time.Time) (reports []*core.TestReport, err error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT raw_json FROM test_reports WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp DESC`,
 		start, end,
@@ -112,9 +118,8 @@ func (r *ReportRepository) GetByTimeRange(ctx context.Context, start, end time.T
 	if err != nil {
 		return nil, fmt.Errorf("failed to query reports: %w", err)
 	}
-	defer rows.Close()
+	defer closeRows(rows, &err)
 
-	var reports []*core.TestReport
 	for rows.Next() {
 		var rawJSON string
 		if err := rows.Scan(&rawJSON); err != nil {
@@ -134,7 +139,7 @@ func (r *ReportRepository) GetByTimeRange(ctx context.Context, start, end time.T
 	return reports, nil
 }
 
-func (r *ReportRepository) GetFailureHistory(ctx context.Context, testName string, limit int) ([]*core.TestReport, error) {
+func (r *ReportRepository) GetFailureHistory(ctx context.Context, testName string, limit int) (reports []*core.TestReport, err error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT report_id FROM test_failures WHERE test_name = ? ORDER BY timestamp DESC LIMIT ?`,
 		testName, limit,
@@ -142,7 +147,7 @@ func (r *ReportRepository) GetFailureHistory(ctx context.Context, testName strin
 	if err != nil {
 		return nil, fmt.Errorf("failed to query failure history: %w", err)
 	}
-	defer rows.Close()
+	defer closeRows(rows, &err)
 
 	var reportIDs []string
 	for rows.Next() {
@@ -175,9 +180,8 @@ func (r *ReportRepository) GetFailureHistory(ctx context.Context, testName strin
 	if err != nil {
 		return nil, fmt.Errorf("failed to query reports: %w", err)
 	}
-	defer reportRows.Close()
+	defer closeRows(reportRows, &err)
 
-	var reports []*core.TestReport
 	for reportRows.Next() {
 		var rawJSON string
 		if err := reportRows.Scan(&rawJSON); err != nil {
@@ -208,12 +212,12 @@ func (r *ReportRepository) Count(ctx context.Context) (int64, error) {
 	return count, nil
 }
 
-func (r *ReportRepository) Delete(ctx context.Context, id string) error {
+func (r *ReportRepository) Delete(ctx context.Context, id string) (err error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollback(tx, &err)
 
 	_, err = tx.ExecContext(ctx,
 		`DELETE FROM test_failures WHERE report_id = ?`, id,
@@ -229,7 +233,7 @@ func (r *ReportRepository) Delete(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to delete report: %w", err)
 	}
 
-	return tx.Commit()
+	return commit(tx)
 }
 
 func (r *ReportRepository) GetTestFailureCounts(ctx context.Context, testName string, since time.Time, excludeReportID string) (int, error) {

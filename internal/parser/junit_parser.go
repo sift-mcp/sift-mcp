@@ -3,6 +3,7 @@ package parser
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -11,11 +12,6 @@ import (
 	"github.com/google/uuid"
 	"sift/internal/core"
 )
-
-type junitTestSuites struct {
-	XMLName xml.Name         `xml:"testsuites"`
-	Suites  []junitTestSuite `xml:"testsuite"`
-}
 
 type junitTestSuite struct {
 	XMLName   xml.Name        `xml:"testsuite"`
@@ -82,7 +78,7 @@ func (p *JUnitParser) ParseStream(reader io.Reader) (*core.TestReport, error) {
 
 	for {
 		token, err := decoder.Token()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

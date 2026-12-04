@@ -36,106 +36,113 @@ func (s *SummarizeStage) groupingKey(f core.FailedTestInfo) string {
 	return f.ErrorSummary + "|" + f.ErrorClassification
 }
 
+type groupAccumulator struct {
+	fingerprint         string
+	rootCause           string
+	errorClassification string
+	errorSummary        string
+	category            core.FailureCategory
+	testCount           int
+	suiteCountMap       map[string]int
+	firstSeen           time.Time
+	lastSeen            time.Time
+	isFlaky             bool
+	originalCount       int
+	cascadeCount        int
+}
+
+func newGroupAccumulator(f core.FailedTestInfo) *groupAccumulator {
+	rootCause := f.CleanedRootCause
+	if rootCause == "" {
+		rootCause = f.ErrorSummary
+	}
+
+	fingerprint := "unknown"
+	if f.HistoricalContext != nil && f.HistoricalContext.ErrorFingerprint != "" {
+		fingerprint = f.HistoricalContext.ErrorFingerprint
+	}
+
+	return &groupAccumulator{
+		fingerprint:         fingerprint,
+		rootCause:           rootCause,
+		errorClassification: f.ErrorClassification,
+		errorSummary:        f.ErrorSummary,
+		category:            classifyCategory(f.ErrorClassification, rootCause),
+		suiteCountMap:       make(map[string]int),
+	}
+}
+
+func (acc *groupAccumulator) add(f core.FailedTestInfo) {
+	acc.testCount++
+	acc.suiteCountMap[f.Classname]++
+
+	if f.IsCascade {
+		acc.cascadeCount++
+	} else {
+		acc.originalCount++
+	}
+
+	hc := f.HistoricalContext
+	if hc == nil {
+		return
+	}
+	if !hc.FirstSeen.IsZero() && (acc.firstSeen.IsZero() || hc.FirstSeen.Before(acc.firstSeen)) {
+		acc.firstSeen = hc.FirstSeen
+	}
+	if hc.LastSeen.After(acc.lastSeen) {
+		acc.lastSeen = hc.LastSeen
+	}
+	acc.isFlaky = acc.isFlaky || hc.IsFlaky
+}
+
+func (acc *groupAccumulator) suiteList() []string {
+	suites := make([]string, 0, len(acc.suiteCountMap))
+	for suite, count := range acc.suiteCountMap {
+		shortName := suite
+		if idx := strings.LastIndex(suite, "."); idx >= 0 {
+			shortName = suite[idx+1:]
+		}
+		suites = append(suites, fmt.Sprintf("%s (%d)", shortName, count))
+	}
+	sort.Strings(suites)
+	return suites
+}
+
+func (acc *groupAccumulator) toGroup() core.FailureGroup {
+	return core.FailureGroup{
+		RootCause:            acc.rootCause,
+		ErrorClassification:  acc.errorClassification,
+		Fingerprint:          acc.fingerprint,
+		Category:             acc.category,
+		AffectedTests:        acc.testCount,
+		OriginalFailureCount: acc.originalCount,
+		CascadeFailureCount:  acc.cascadeCount,
+		AffectedSuites:       acc.suiteList(),
+		SampleMessage:        acc.errorSummary,
+		FirstSeen:            acc.firstSeen,
+		LastSeen:             acc.lastSeen,
+		IsFlaky:              acc.isFlaky,
+	}
+}
+
 func (s *SummarizeStage) groupByRootCause(failures []core.FailedTestInfo) []core.FailureGroup {
-	if len(failures) == 0 {
-		return []core.FailureGroup{}
-	}
-
-	type groupAccumulator struct {
-		fingerprint         string
-		rootCause           string
-		errorClassification string
-		errorSummary        string
-		category            core.FailureCategory
-		testNames           []string
-		suiteCountMap       map[string]int
-		firstSeen           time.Time
-		lastSeen            time.Time
-		isFlaky             bool
-		originalCount       int
-		cascadeCount        int
-	}
-
 	grouped := make(map[string]*groupAccumulator)
 	insertOrder := make([]string, 0)
 
 	for _, f := range failures {
 		key := s.groupingKey(f)
-
 		acc, exists := grouped[key]
 		if !exists {
-			rootCause := f.CleanedRootCause
-			if rootCause == "" {
-				rootCause = f.ErrorSummary
-			}
-
-			fingerprint := "unknown"
-			if f.HistoricalContext != nil && f.HistoricalContext.ErrorFingerprint != "" {
-				fingerprint = f.HistoricalContext.ErrorFingerprint
-			}
-
-			acc = &groupAccumulator{
-				fingerprint:         fingerprint,
-				rootCause:           rootCause,
-				errorClassification: f.ErrorClassification,
-				errorSummary:        f.ErrorSummary,
-				category:            classifyCategory(f.ErrorClassification, rootCause),
-				suiteCountMap:       make(map[string]int),
-			}
+			acc = newGroupAccumulator(f)
 			grouped[key] = acc
 			insertOrder = append(insertOrder, key)
 		}
-
-		acc.testNames = append(acc.testNames, f.Classname+"."+f.Name)
-		acc.suiteCountMap[f.Classname]++
-
-		if f.IsCascade {
-			acc.cascadeCount++
-		} else {
-			acc.originalCount++
-		}
-
-		if f.HistoricalContext != nil {
-			if !f.HistoricalContext.FirstSeen.IsZero() && (acc.firstSeen.IsZero() || f.HistoricalContext.FirstSeen.Before(acc.firstSeen)) {
-				acc.firstSeen = f.HistoricalContext.FirstSeen
-			}
-			if f.HistoricalContext.LastSeen.After(acc.lastSeen) {
-				acc.lastSeen = f.HistoricalContext.LastSeen
-			}
-			if f.HistoricalContext.IsFlaky {
-				acc.isFlaky = true
-			}
-		}
+		acc.add(f)
 	}
 
 	groups := make([]core.FailureGroup, 0, len(grouped))
 	for _, key := range insertOrder {
-		acc := grouped[key]
-
-		suitesList := make([]string, 0, len(acc.suiteCountMap))
-		for suite, count := range acc.suiteCountMap {
-			shortName := suite
-			if idx := strings.LastIndex(suite, "."); idx >= 0 {
-				shortName = suite[idx+1:]
-			}
-			suitesList = append(suitesList, fmt.Sprintf("%s (%d)", shortName, count))
-		}
-		sort.Strings(suitesList)
-
-		groups = append(groups, core.FailureGroup{
-			RootCause:            acc.rootCause,
-			ErrorClassification:  acc.errorClassification,
-			Fingerprint:          acc.fingerprint,
-			Category:             acc.category,
-			AffectedTests:        len(acc.testNames),
-			OriginalFailureCount: acc.originalCount,
-			CascadeFailureCount:  acc.cascadeCount,
-			AffectedSuites:       suitesList,
-			SampleMessage:        acc.errorSummary,
-			FirstSeen:            acc.firstSeen,
-			LastSeen:             acc.lastSeen,
-			IsFlaky:              acc.isFlaky,
-		})
+		groups = append(groups, grouped[key].toGroup())
 	}
 
 	sort.Slice(groups, func(i, j int) bool {
@@ -221,51 +228,47 @@ func (s *SummarizeStage) computeDelta(ctx context.Context, report *core.TestRepo
 
 	previousReports, err := s.repo.GetByTimeRange(ctx, start, end)
 	if err != nil || len(previousReports) == 0 {
-		return &core.RunDelta{
-			NewFailures:    len(currentFailures),
-			FixedSinceLast: 0,
-			Recurring:      0,
-		}
+		return &core.RunDelta{NewFailures: len(currentFailures)}
 	}
 
-	previousReport := previousReports[0]
+	return diffFailureSets(reportFailureSet(previousReports[0]), currentFailureSet(currentFailures))
+}
 
-	previousFailureSet := make(map[string]bool)
-	for _, suite := range previousReport.Suites {
+func reportFailureSet(report *core.TestReport) map[string]bool {
+	set := make(map[string]bool)
+	for _, suite := range report.Suites {
 		for _, tc := range suite.Cases {
 			if tc.Status == core.TestStatusFailed || tc.Status == core.TestStatusErrored {
-				previousFailureSet[tc.Classname+"."+tc.Name] = true
+				set[tc.Classname+"."+tc.Name] = true
 			}
 		}
 	}
+	return set
+}
 
-	currentFailureSet := make(map[string]bool)
-	for _, f := range currentFailures {
-		currentFailureSet[f.Classname+"."+f.Name] = true
+func currentFailureSet(failures []core.FailedTestInfo) map[string]bool {
+	set := make(map[string]bool, len(failures))
+	for _, f := range failures {
+		set[f.Classname+"."+f.Name] = true
 	}
+	return set
+}
 
-	newFailures := 0
-	recurring := 0
-	for key := range currentFailureSet {
-		if previousFailureSet[key] {
-			recurring++
+func diffFailureSets(previous, current map[string]bool) *core.RunDelta {
+	delta := &core.RunDelta{}
+	for key := range current {
+		if previous[key] {
+			delta.Recurring++
 		} else {
-			newFailures++
+			delta.NewFailures++
 		}
 	}
-
-	fixedSinceLast := 0
-	for key := range previousFailureSet {
-		if !currentFailureSet[key] {
-			fixedSinceLast++
+	for key := range previous {
+		if !current[key] {
+			delta.FixedSinceLast++
 		}
 	}
-
-	return &core.RunDelta{
-		NewFailures:    newFailures,
-		FixedSinceLast: fixedSinceLast,
-		Recurring:      recurring,
-	}
+	return delta
 }
 
 func (s *SummarizeStage) buildSummary(report *core.TestReport, result *core.AnalysisResult) string {
