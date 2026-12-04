@@ -18,17 +18,11 @@ jobs:
         with:
           go-version: "1.24"
 
-      - name: Check formatting
-        run: test -z "$(gofmt -l cmd internal)"
+      - name: Install golangci-lint
+        run: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.15.0
 
-      - name: Vet
-        run: go vet ./...
-
-      - name: Build
-        run: go build ./...
-
-      - name: Test
-        run: go test ./...
+      - name: Check
+        run: make check
 
   release-config:
     runs-on: ubuntu-latest

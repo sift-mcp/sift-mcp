@@ -82,8 +82,7 @@ func (t *Tools) ingestReport(ctx context.Context, args map[string]interface{}) T
 		return ErrorResult(fmt.Sprintf("analysis failed: %v", err))
 	}
 
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
+	return jsonResult(result)
 }
 
 func (t *Tools) analyzeResultsTool() Tool {
@@ -119,8 +118,7 @@ func (t *Tools) analyzeResults(ctx context.Context, args map[string]interface{})
 		return ErrorResult(fmt.Sprintf("analysis failed: %v", err))
 	}
 
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
+	return jsonResult(result)
 }
 
 func (t *Tools) getFailureHistoryTool() Tool {
@@ -186,8 +184,7 @@ func (t *Tools) getFailureHistory(ctx context.Context, args map[string]interface
 		"history":       entries,
 	}
 
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
+	return jsonResult(result)
 }
 
 func (t *Tools) getFlakyTestsTool() Tool {
@@ -212,56 +209,62 @@ func (t *Tools) getFlakyTestsTool() Tool {
 	}
 }
 
-func (t *Tools) getFlakyTests(ctx context.Context, args map[string]interface{}) ToolsCallResult {
-	timeRange := "7d"
-	if tr, ok := args["time_range"].(string); ok {
-		timeRange = tr
+func stringArg(args map[string]interface{}, key, fallback string) string {
+	if v, ok := args[key].(string); ok {
+		return v
 	}
+	return fallback
+}
 
-	minRuns := 3
-	if mr, ok := args["min_runs"].(float64); ok {
-		minRuns = int(mr)
-	}
-
+func (t *Tools) reportsInRange(ctx context.Context, timeRange string) ([]*core.TestReport, error) {
 	duration, err := parseTimeDuration(timeRange)
 	if err != nil {
-		return ErrorResult(fmt.Sprintf("invalid time_range: %v", err))
+		return nil, fmt.Errorf("invalid time_range: %w", err)
 	}
-
 	end := time.Now()
-	start := end.Add(-duration)
-
-	reports, err := t.repo.GetByTimeRange(ctx, start, end)
+	reports, err := t.repo.GetByTimeRange(ctx, end.Add(-duration), end)
 	if err != nil {
-		return ErrorResult(fmt.Sprintf("failed to get reports: %v", err))
+		return nil, fmt.Errorf("failed to get reports: %w", err)
 	}
+	return reports, nil
+}
 
-	type testKey struct {
-		Classname string
-		Name      string
-	}
-	type testStats struct {
-		Passes   int
-		Failures int
-	}
-	stats := make(map[testKey]*testStats)
+func isFailure(status core.TestStatus) bool {
+	return status == core.TestStatusFailed || status == core.TestStatusErrored
+}
 
+type flakyKey struct {
+	Classname string
+	Name      string
+}
+
+type flakyCounts struct {
+	Passes   int
+	Failures int
+}
+
+func countRuns(reports []*core.TestReport) map[flakyKey]*flakyCounts {
+	stats := make(map[flakyKey]*flakyCounts)
 	for _, report := range reports {
 		for _, suite := range report.Suites {
 			for _, tc := range suite.Cases {
-				key := testKey{Classname: tc.Classname, Name: tc.Name}
+				key := flakyKey{Classname: tc.Classname, Name: tc.Name}
 				if stats[key] == nil {
-					stats[key] = &testStats{}
+					stats[key] = &flakyCounts{}
 				}
-				if tc.Status == core.TestStatusPassed {
+				switch {
+				case tc.Status == core.TestStatusPassed:
 					stats[key].Passes++
-				} else if tc.Status == core.TestStatusFailed || tc.Status == core.TestStatusErrored {
+				case isFailure(tc.Status):
 					stats[key].Failures++
 				}
 			}
 		}
 	}
+	return stats
+}
 
+func flakyFromCounts(stats map[flakyKey]*flakyCounts, minRuns int) []core.FlakyTestInfo {
 	var flakyTests []core.FlakyTestInfo
 	for key, s := range stats {
 		totalRuns := s.Passes + s.Failures
@@ -276,20 +279,33 @@ func (t *Tools) getFlakyTests(ctx context.Context, args map[string]interface{}) 
 			Failures:      s.Failures,
 		})
 	}
-
 	sort.Slice(flakyTests, func(i, j int) bool {
 		return flakyTests[i].FlakinessRate > flakyTests[j].FlakinessRate
 	})
+	return flakyTests
+}
 
-	result := map[string]interface{}{
+func (t *Tools) getFlakyTests(ctx context.Context, args map[string]interface{}) ToolsCallResult {
+	timeRange := stringArg(args, "time_range", "7d")
+
+	minRuns := 3
+	if mr, ok := args["min_runs"].(float64); ok {
+		minRuns = int(mr)
+	}
+
+	reports, err := t.reportsInRange(ctx, timeRange)
+	if err != nil {
+		return ErrorResult(err.Error())
+	}
+
+	flakyTests := flakyFromCounts(countRuns(reports), minRuns)
+
+	return jsonResult(map[string]interface{}{
 		"time_range":       timeRange,
 		"reports_analyzed": len(reports),
 		"flaky_tests":      flakyTests,
 		"flaky_count":      len(flakyTests),
-	}
-
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
+	})
 }
 
 func (t *Tools) getReportStatsTool() Tool {
@@ -309,89 +325,85 @@ func (t *Tools) getReportStatsTool() Tool {
 	}
 }
 
-func (t *Tools) getReportStats(ctx context.Context, args map[string]interface{}) ToolsCallResult {
-	timeRange := "30d"
-	if tr, ok := args["time_range"].(string); ok {
-		timeRange = tr
-	}
+type topFailer struct {
+	Name  string `json:"name"`
+	Count int    `json:"failure_count"`
+}
 
-	duration, err := parseTimeDuration(timeRange)
-	if err != nil {
+type reportTotals struct {
+	tests, passed, failed, skipped, errored int
+	failureCounts                           map[string]int
+}
+
+func sumReports(reports []*core.TestReport) reportTotals {
+	totals := reportTotals{failureCounts: make(map[string]int)}
+	for _, r := range reports {
+		totals.tests += r.TotalTests
+		totals.passed += r.Passed
+		totals.failed += r.Failed
+		totals.skipped += r.Skipped
+		totals.errored += r.Errored
+		for _, suite := range r.Suites {
+			for _, tc := range suite.Cases {
+				if isFailure(tc.Status) {
+					totals.failureCounts[tc.Classname+"."+tc.Name]++
+				}
+			}
+		}
+	}
+	return totals
+}
+
+func topFailers(failureCounts map[string]int, limit int) []topFailer {
+	var top []topFailer
+	for name, count := range failureCounts {
+		top = append(top, topFailer{Name: name, Count: count})
+	}
+	sort.Slice(top, func(i, j int) bool {
+		return top[i].Count > top[j].Count
+	})
+	if len(top) > limit {
+		top = top[:limit]
+	}
+	return top
+}
+
+func (t *Tools) getReportStats(ctx context.Context, args map[string]interface{}) ToolsCallResult {
+	timeRange := stringArg(args, "time_range", "30d")
+
+	if _, err := parseTimeDuration(timeRange); err != nil {
 		return ErrorResult(fmt.Sprintf("invalid time_range: %v", err))
 	}
-
-	end := time.Now()
-	start := end.Add(-duration)
 
 	totalCount, err := t.repo.Count(ctx)
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("failed to count reports: %v", err))
 	}
 
-	reports, err := t.repo.GetByTimeRange(ctx, start, end)
+	reports, err := t.reportsInRange(ctx, timeRange)
 	if err != nil {
-		return ErrorResult(fmt.Sprintf("failed to get reports: %v", err))
+		return ErrorResult(err.Error())
 	}
 
-	totalTests := 0
-	totalPassed := 0
-	totalFailed := 0
-	totalSkipped := 0
-	totalErrored := 0
-	failureCounts := make(map[string]int)
-
-	for _, r := range reports {
-		totalTests += r.TotalTests
-		totalPassed += r.Passed
-		totalFailed += r.Failed
-		totalSkipped += r.Skipped
-		totalErrored += r.Errored
-
-		for _, suite := range r.Suites {
-			for _, tc := range suite.Cases {
-				if tc.Status == core.TestStatusFailed || tc.Status == core.TestStatusErrored {
-					key := tc.Classname + "." + tc.Name
-					failureCounts[key]++
-				}
-			}
-		}
-	}
-
-	type topFailer struct {
-		Name  string `json:"name"`
-		Count int    `json:"failure_count"`
-	}
-	var topFailing []topFailer
-	for name, count := range failureCounts {
-		topFailing = append(topFailing, topFailer{Name: name, Count: count})
-	}
-	sort.Slice(topFailing, func(i, j int) bool {
-		return topFailing[i].Count > topFailing[j].Count
-	})
-	if len(topFailing) > 10 {
-		topFailing = topFailing[:10]
-	}
+	totals := sumReports(reports)
 
 	passRate := float64(0)
-	if totalTests > 0 {
-		passRate = float64(totalPassed) / float64(totalTests) * 100
+	if totals.tests > 0 {
+		passRate = float64(totals.passed) / float64(totals.tests) * 100
 	}
 
-	result := map[string]interface{}{
+	return jsonResult(map[string]interface{}{
 		"total_reports_all_time": totalCount,
 		"reports_in_range":       len(reports),
 		"time_range":             timeRange,
-		"total_tests":            totalTests,
-		"total_passed":           totalPassed,
-		"total_failed":           totalFailed,
-		"total_errored":          totalErrored,
-		"total_skipped":          totalSkipped,
+		"total_tests":            totals.tests,
+		"total_passed":           totals.passed,
+		"total_failed":           totals.failed,
+		"total_errored":          totals.errored,
+		"total_skipped":          totals.skipped,
 		"pass_rate_pct":          fmt.Sprintf("%.2f", passRate),
-		"top_failing_tests":      topFailing,
-	}
-
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
+		"top_failing_tests":      topFailers(totals.failureCounts, 10),
+	})
 }
 
 func (t *Tools) getSeverityTrendTool() Tool {
@@ -417,57 +429,47 @@ func (t *Tools) getSeverityTrendTool() Tool {
 	}
 }
 
-func (t *Tools) getSeverityTrend(ctx context.Context, args map[string]interface{}) ToolsCallResult {
-	timeRange := "7d"
-	if tr, ok := args["time_range"].(string); ok {
-		timeRange = tr
-	}
-
-	bucket := "day"
-	if b, ok := args["bucket"].(string); ok {
-		bucket = b
-	}
-
-	duration, err := parseTimeDuration(timeRange)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("invalid time_range: %v", err))
-	}
-
-	end := time.Now()
-	start := end.Add(-duration)
-
-	reports, err := t.repo.GetByTimeRange(ctx, start, end)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("failed to get reports: %v", err))
-	}
-
+func severityBuckets(reports []*core.TestReport, bucket string) map[string]map[string]int {
 	buckets := make(map[string]map[string]int)
-
 	for _, report := range reports {
 		bucketKey := formatBucketKey(report.Timestamp, bucket)
-
 		for _, suite := range report.Suites {
 			for _, tc := range suite.Cases {
-				if tc.Status != core.TestStatusFailed && tc.Status != core.TestStatusErrored {
+				if !isFailure(tc.Status) {
 					continue
 				}
-				severity := string(classifySeverityForTrend(tc))
 				if buckets[bucketKey] == nil {
 					buckets[bucketKey] = make(map[string]int)
 				}
-				buckets[bucketKey][severity]++
+				buckets[bucketKey][string(classifySeverityForTrend(tc))]++
 			}
 		}
 	}
+	return buckets
+}
 
-	result := map[string]interface{}{
-		"time_range": timeRange,
-		"bucket":     bucket,
-		"trend":      buckets,
+func (t *Tools) getSeverityTrend(ctx context.Context, args map[string]interface{}) ToolsCallResult {
+	timeRange := stringArg(args, "time_range", "7d")
+	bucket := stringArg(args, "bucket", "day")
+
+	reports, err := t.reportsInRange(ctx, timeRange)
+	if err != nil {
+		return ErrorResult(err.Error())
 	}
 
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
+	return jsonResult(map[string]interface{}{
+		"time_range": timeRange,
+		"bucket":     bucket,
+		"trend":      severityBuckets(reports, bucket),
+	})
+}
+
+func parseCount(s, suffix string) (int, error) {
+	var n int
+	if _, err := fmt.Sscanf(strings.TrimSuffix(s, suffix), "%d", &n); err != nil {
+		return 0, fmt.Errorf("parsing %q: %w", s, err)
+	}
+	return n, nil
 }
 
 func parseTimeDuration(s string) (time.Duration, error) {
@@ -477,24 +479,20 @@ func parseTimeDuration(s string) (time.Duration, error) {
 	}
 
 	if strings.HasSuffix(s, "d") {
-		days := strings.TrimSuffix(s, "d")
-		var d int
-		if _, err := fmt.Sscanf(days, "%d", &d); err != nil {
-			return 0, err
-		}
-		return time.Duration(d) * 24 * time.Hour, nil
+		days, err := parseCount(s, "d")
+		return time.Duration(days) * 24 * time.Hour, err
 	}
 
 	if strings.HasSuffix(s, "w") {
-		weeks := strings.TrimSuffix(s, "w")
-		var w int
-		if _, err := fmt.Sscanf(weeks, "%d", &w); err != nil {
-			return 0, err
-		}
-		return time.Duration(w) * 7 * 24 * time.Hour, nil
+		weeks, err := parseCount(s, "w")
+		return time.Duration(weeks) * 7 * 24 * time.Hour, err
 	}
 
-	return time.ParseDuration(s)
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("parsing %q: %w", s, err)
+	}
+	return d, nil
 }
 
 func formatBucketKey(t time.Time, bucket string) string {
@@ -517,4 +515,12 @@ func classifySeverityForTrend(tc core.TestCase) core.FailureSeverity {
 		return core.FailureSeverityMedium
 	}
 	return core.FailureSeverityHigh
+}
+
+func jsonResult(v interface{}) ToolsCallResult {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return ErrorResult(fmt.Sprintf("failed to encode result: %v", err))
+	}
+	return ToolsCallResult{Content: []Content{TextContent(string(data))}}
 }

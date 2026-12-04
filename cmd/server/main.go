@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,6 +13,13 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "sift: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() (err error) {
 	dbPath := "sift.db"
 	if envPath := os.Getenv("SIFT_DB_PATH"); envPath != "" {
 		dbPath = envPath
@@ -20,34 +27,25 @@ func main() {
 
 	dbProvider, err := database.NewSQLiteProvider(dbPath)
 	if err != nil {
-		log.Fatalf("Failed to initialize database: %v", err)
+		return fmt.Errorf("initializing database: %w", err)
 	}
-	defer dbProvider.Close()
+	defer func() {
+		err = errors.Join(err, dbProvider.Close())
+	}()
 
 	if err := database.Migrate(dbProvider); err != nil {
-		log.Fatalf("Failed to run migrations: %v", err)
+		return fmt.Errorf("running migrations: %w", err)
 	}
 
-	factory := server.NewFactory(dbProvider)
-	mcpServer := factory.CreateMCPServer()
+	mcpServer := server.NewFactory(dbProvider).CreateMCPServer()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		fmt.Fprintln(os.Stderr, "Shutting down...")
-		cancel()
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	fmt.Fprintln(os.Stderr, "Sift MCP server starting (stdio transport)")
 
-	if err := mcpServer.Start(ctx); err != nil {
-		if err != context.Canceled {
-			log.Fatalf("MCP server error: %v", err)
-		}
+	if err := mcpServer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("mcp server: %w", err)
 	}
+	return nil
 }

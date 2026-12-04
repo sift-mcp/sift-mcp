@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 
 	"sift/internal/core"
 )
@@ -22,7 +23,7 @@ func (s *Service) Analyze(ctx context.Context, report *core.TestReport) (*core.A
 	result := s.pipeline.Process(ctx, report)
 
 	if err := s.repository.Store(ctx, report); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("storing report: %w", err)
 	}
 
 	if err := s.recordFingerprints(ctx, report, result); err != nil {
@@ -43,7 +44,7 @@ func (s *Service) recordFingerprints(ctx context.Context, report *core.TestRepor
 			report.Timestamp,
 		)
 		if err != nil {
-			return err
+			return fmt.Errorf("recording fingerprint: %w", err)
 		}
 	}
 	return nil

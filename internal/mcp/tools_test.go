@@ -50,7 +50,7 @@ func (m *mockParser) Parse(data []byte) (*core.TestReport, error) {
 func (m *mockParser) ParseStream(reader io.Reader) (*core.TestReport, error) {
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading report: %w", err)
 	}
 	return m.Parse(data)
 }
@@ -242,9 +242,11 @@ func TestGetReportStats(t *testing.T) {
 	}
 
 	var stats map[string]interface{}
-	json.Unmarshal([]byte(result.Content[0].Text), &stats)
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &stats); err != nil {
+		t.Fatalf("decoding stats: %v", err)
+	}
 
-	if stats["total_reports_all_time"].(float64) != 1 {
+	if total, ok := stats["total_reports_all_time"].(float64); !ok || total != 1 {
 		t.Errorf("expected 1 total report, got %v", stats["total_reports_all_time"])
 	}
 }
@@ -270,9 +272,11 @@ func TestGetFailureHistory(t *testing.T) {
 	}
 
 	var history map[string]interface{}
-	json.Unmarshal([]byte(result.Content[0].Text), &history)
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &history); err != nil {
+		t.Fatalf("decoding history: %v", err)
+	}
 
-	if history["failure_count"].(float64) != 1 {
+	if count, ok := history["failure_count"].(float64); !ok || count != 1 {
 		t.Errorf("expected 1 failure, got %v", history["failure_count"])
 	}
 }

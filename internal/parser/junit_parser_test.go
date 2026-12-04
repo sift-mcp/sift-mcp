@@ -248,3 +248,10 @@ func TestFormat(t *testing.T) {
 		t.Errorf("expected format 'junit', got '%s'", p.Format())
 	}
 }
+
+func TestParseEmptyTestsuitesIsRejected(t *testing.T) {
+	report, err := NewJUnitParser().Parse(emptyTestsuitesXML)
+	if err == nil {
+		t.Fatalf("expected an error for a report with no suites, got %+v", report)
+	}
+}

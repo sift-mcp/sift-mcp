@@ -19,52 +19,71 @@ func (s *EnrichHistoryStage) Name() string {
 	return "enrich_history"
 }
 
+type enrichWindow struct {
+	reportID     string
+	oneDayAgo    time.Time
+	sevenDaysAgo time.Time
+	totalReports int64
+}
+
 func (s *EnrichHistoryStage) Process(ctx context.Context, report *core.TestReport, result *core.AnalysisResult) {
 	if s.repo == nil {
 		return
 	}
 
-	asOf := report.Timestamp
-	oneDayAgo := asOf.Add(-24 * time.Hour)
-	sevenDaysAgo := asOf.Add(-7 * 24 * time.Hour)
-
-	totalReports, _ := s.repo.Count(ctx)
+	window := enrichWindow{
+		reportID:     report.ID,
+		oneDayAgo:    report.Timestamp.Add(-24 * time.Hour),
+		sevenDaysAgo: report.Timestamp.Add(-7 * 24 * time.Hour),
+	}
+	if total, err := s.repo.Count(ctx); err == nil {
+		window.totalReports = total
+	}
 
 	for i := range result.FailedTests {
 		failedTest := &result.FailedTests[i]
-
 		if failedTest.HistoricalContext == nil {
 			failedTest.HistoricalContext = &core.HistoricalContext{}
 		}
-
-		count24h, err := s.repo.GetTestFailureCounts(ctx, failedTest.Name, oneDayAgo, report.ID)
-		if err == nil {
-			failedTest.HistoricalContext.FailureCount24h = count24h
-		}
-
-		count7d, err := s.repo.GetTestFailureCounts(ctx, failedTest.Name, sevenDaysAgo, report.ID)
-		if err == nil {
-			failedTest.HistoricalContext.FailureCount7d = count7d
-		}
-
-		lastSuccess, err := s.repo.GetTestLastSuccess(ctx, failedTest.Name)
-		if err == nil && !lastSuccess.IsZero() {
-			failedTest.HistoricalContext.LastSeen = lastSuccess
-		}
-
-		fingerprint := failedTest.HistoricalContext.ErrorFingerprint
-		if fingerprint != "" {
-			occurrences, firstSeen, lastSeen, err := s.repo.GetErrorFingerprint(ctx, fingerprint)
-			if err == nil && occurrences > 0 {
-				failedTest.HistoricalContext.FirstSeen = firstSeen
-				failedTest.HistoricalContext.LastSeen = lastSeen
-			}
-		}
-
-		if totalReports > 0 {
-			failureReports, _ := s.repo.GetFailureHistory(ctx, failedTest.Name, int(totalReports))
-			passCount := int(totalReports) - len(failureReports)
-			failedTest.HistoricalContext.IsFlaky = len(failureReports) > 0 && passCount > 0
-		}
+		s.enrichCounts(ctx, failedTest, window)
+		s.enrichSeen(ctx, failedTest)
+		s.enrichFlakiness(ctx, failedTest, window.totalReports)
 	}
+}
+
+func (s *EnrichHistoryStage) enrichCounts(ctx context.Context, failedTest *core.FailedTestInfo, window enrichWindow) {
+	hc := failedTest.HistoricalContext
+	if count, err := s.repo.GetTestFailureCounts(ctx, failedTest.Name, window.oneDayAgo, window.reportID); err == nil {
+		hc.FailureCount24h = count
+	}
+	if count, err := s.repo.GetTestFailureCounts(ctx, failedTest.Name, window.sevenDaysAgo, window.reportID); err == nil {
+		hc.FailureCount7d = count
+	}
+}
+
+func (s *EnrichHistoryStage) enrichSeen(ctx context.Context, failedTest *core.FailedTestInfo) {
+	hc := failedTest.HistoricalContext
+	if lastSuccess, err := s.repo.GetTestLastSuccess(ctx, failedTest.Name); err == nil && !lastSuccess.IsZero() {
+		hc.LastSeen = lastSuccess
+	}
+	if hc.ErrorFingerprint == "" {
+		return
+	}
+	occurrences, firstSeen, lastSeen, err := s.repo.GetErrorFingerprint(ctx, hc.ErrorFingerprint)
+	if err == nil && occurrences > 0 {
+		hc.FirstSeen = firstSeen
+		hc.LastSeen = lastSeen
+	}
+}
+
+func (s *EnrichHistoryStage) enrichFlakiness(ctx context.Context, failedTest *core.FailedTestInfo, totalReports int64) {
+	if totalReports <= 0 {
+		return
+	}
+	failureReports, err := s.repo.GetFailureHistory(ctx, failedTest.Name, int(totalReports))
+	if err != nil {
+		return
+	}
+	passCount := int(totalReports) - len(failureReports)
+	failedTest.HistoricalContext.IsFlaky = len(failureReports) > 0 && passCount > 0
 }
