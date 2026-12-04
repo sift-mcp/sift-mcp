@@ -78,7 +78,7 @@ async function downloadAndExtract(version) {
   const binaryName = process.platform === "win32" ? "sift.exe" : "sift";
 
   if (assetName.endsWith(".zip")) {
-    execSync(`unzip -o "${tmpFile}" ${binaryName} -d "${BINARY_DIR}"`, {
+    execSync(`tar -xf "${tmpFile}" -C "${BINARY_DIR}" ${binaryName}`, {
       stdio: "pipe",
     });
   } else {
